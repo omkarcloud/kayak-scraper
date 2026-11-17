@@ -1,6 +1,11 @@
 """KAYAK transport: plain curl_cffi with browser-impersonated TLS, no
-browser. Egress: the pod's own IP first (knob config.KAYAK_EXIT), a sticky
-datacenter exit (config.kayak_block_proxy()) for KAYAK_BLOCK_HOLD_S after a block — pod probe
+browser. Egress: the pod's own IP first (knob config.KAYAK_EXIT); after a
+block new sessions ride config.kayak_block_proxy() for KAYAK_BLOCK_HOLD_S,
+since 2026-11-11 the shared gateway exit (KAYAK_FALLBACK_EXIT = "gateway", a fresh
+gateway address per request: 86/86 upstream requests 200 through it that day,
+13 home-page mints each honoured by the /i/api calls that followed from
+other addresses), and the LAST retry of a call the gateway also failed
+rides a sticky datacenter exit (kayak_block_proxy(last=True)) — pod probe
 2026-11-07 (scrapers-patchright-depl-74fddd498d-rfmk6): every surface below
 200 from the pod's own IP, 2/2 datacenter and 2/2 US residential ports.
 
@@ -72,6 +77,7 @@ import egress
 import identity_pool
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
 from kayak.refs import LOCATION_TYPES, REVIEWS_PAGE_SIZE, SITE, hotel_page_path
+from scraper_utils.pages import page_title as _page_title
 
 IMPERSONATE = "chrome"
 PAGE_TIMEOUT = 60     # the home page and a hotel page are 1.1-1.7 MB
@@ -118,12 +124,18 @@ class KayakNotFound(NotFound):
 # page; both die with the session. It owns ONE curl handle, so the pool lends
 # it to one request at a time; threads take turns on it.
 _hold_lock = threading.Lock()
-_hold_until = 0.0     # new sessions ride a datacenter exit until this time (after a block)
+_hold_until = 0.0     # new sessions ride the block tier (the gateway exit) until this time (after a block)
+# Per request thread: `failed_exit` = the exit of the session the call's last
+# failed attempt rode, `last_resort` = this attempt is the call's last retry
+# after a failure on the gateway, so it borrows a datacenter session.
+_local = threading.local()
+LAST_RESORT = "last"      # the pool key of those datacenter sessions
 
 
 def _proxy_for_new_session():
-    """config.kayak_proxy() (None = the pod's own IP), or a datacenter exit
-    while a block hold is running on the direct tier."""
+    """config.kayak_proxy() (None = the pod's own IP), or the block tier
+    (config.kayak_block_proxy(): the gateway exit) while a block hold is
+    running on the direct tier."""
     proxy = config.kayak_proxy()
     if proxy is None and time.monotonic() < _hold_until:
         return config.kayak_block_proxy()
@@ -141,12 +153,10 @@ class _Session(identity_pool.Identity):
     (`kayak_token`, None until the first /i/api call mints it)."""
 
     def __init__(self, proxy):
-        from curl_cffi import requests as curl_requests
         super().__init__(exit=proxy)
-        self.curl = curl_requests.Session(impersonate=IMPERSONATE, use_thread_local_curl=False)
+        # None, a proxy URL, or the gateway exit ("gateway": an exit_gateway.Session, its own cookie jar per target host)
+        self.curl = egress.new_session(proxy, impersonate=IMPERSONATE, use_thread_local_curl=False)
         self.curl.headers["accept-language"] = egress.accept_language(proxy)
-        if proxy:
-            self.curl.proxies = {"http": proxy, "https": proxy}
         self.kayak_token = None
         self.closed = False
 
@@ -162,7 +172,10 @@ class _Session(identity_pool.Identity):
 
 def _mint(key, hint=None):
     """The pool's mint: a cold session on the tier of the moment (the home
-    page is loaded by the first /i/api call, see _mint_session)."""
+    page is loaded by the first /i/api call, see _mint_session); for the
+    LAST_RESORT key a datacenter session."""
+    if key == LAST_RESORT:
+        return _Session(config.kayak_block_proxy(last=True))
     return _Session(_proxy_for_new_session())
 
 
@@ -173,15 +186,22 @@ _sessions = identity_pool.Pool(
     on_retire=lambda ident, reason: ident.close())
 
 
+def _borrow():
+    """A pooled session for this attempt: the tier of the moment, or a
+    datacenter one for the last retry of a call the gateway failed."""
+    return _sessions.borrow(LAST_RESORT if getattr(_local, "last_resort", False) else "")
+
+
 def _on_session(fn):
     """fn(sess) on a borrowed session. A retryable failure marks it dead
     (retired on give-back: its exit, cookies and token go with it), so the
     retry rides a fresh exit."""
-    sess = _sessions.borrow()
+    sess = _borrow()
     try:
         return fn(sess)
     except KayakUpstreamError:
         sess.dead = True
+        _local.failed_exit = sess.exit
         raise
     finally:
         _sessions.give_back(sess)
@@ -189,25 +209,28 @@ def _on_session(fn):
 
 def _retrying(fn):
     """Run fn() under the shared retry policy (KayakUpstreamError only;
-    NotFound / BadRequest surface immediately). A block starts the
-    datacenter hold for new sessions; the failed call already retired its
-    session (_on_session)."""
+    NotFound / BadRequest surface immediately). A block starts the hold
+    that moves new sessions to the block tier (the gateway exit); the failed
+    call already retired its session (_on_session). When the attempt before
+    the last one failed on a gateway session, the last retry rides a
+    datacenter exit: a gateway problem degrades to the old behaviour."""
     last = None
-    for attempt in range(1, config.MAX_RETRIES + 1):
-        try:
-            return fn()
-        except KayakUpstreamError as e:
-            last = e
-            if isinstance(e, KayakBlocked):
-                _note_block()
-            if attempt < config.MAX_RETRIES:
-                time.sleep(config.RETRY_BACKOFF * attempt)
-    raise last
-
-
-def _page_title(text):
-    match = _TITLE_RE.search(text or "")
-    return match.group(1).strip() if match else ""
+    try:
+        for attempt in range(1, config.MAX_RETRIES + 1):
+            try:
+                return fn()
+            except KayakUpstreamError as e:
+                last = e
+                if isinstance(e, KayakBlocked):
+                    _note_block()
+                if attempt < config.MAX_RETRIES:
+                    _local.last_resort = (attempt + 1 == config.MAX_RETRIES
+                                          and bool(config.gateway_exit(getattr(_local, "failed_exit", None))))
+                    time.sleep(config.RETRY_BACKOFF * attempt)
+        raise last
+    finally:
+        _local.last_resort = False
+        _local.failed_exit = None
 
 
 def _looks_captcha(text):
@@ -259,7 +282,7 @@ def _api_get(path, params, referer, label):
     url = SITE + path + ("?" + urlencode(params) if params else "")
 
     def once():
-        sess = _sessions.borrow()
+        sess = _borrow()
         try:
             for attempt in (1, 2):
                 # minted outside the try: a Blocked mint must stay Blocked (block
@@ -275,7 +298,7 @@ def _api_get(path, params, referer, label):
                         sess.dead = True
                         _sessions.give_back(sess)
                         sess = None
-                        sess = _sessions.borrow()
+                        sess = _borrow()
                         continue
                     raise KayakBlocked(f"HTTP {resp.status_code} for {label}: {','.join(codes) or resp.text[:120]}")
                 break
@@ -298,6 +321,7 @@ def _api_get(path, params, referer, label):
         except KayakUpstreamError:
             if sess is not None:
                 sess.dead = True
+                _local.failed_exit = sess.exit
             raise
         finally:
             if sess is not None:

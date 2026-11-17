@@ -35,6 +35,12 @@ def kayak_proxy():
     return os.environ.get("KAYAK_PROXY") or None
 
 
-def kayak_block_proxy():
+def kayak_block_proxy(*args, **kwargs):
     """The proxy a new session uses right after a block (None = direct)."""
     return os.environ.get("KAYAK_PROXY") or None
+
+
+# ---- added by the sync: defaults for a direct run ----
+def gateway_exit(exit=None):
+    return None
+

@@ -42,6 +42,7 @@ import re
 from urllib.parse import parse_qs, urlparse
 
 from kayak.refs import CDN, LOCTYPE, SITE, hotel_link
+from scraper_utils.values import as_dict as _dict, as_list as _list, first_int as _int
 
 _R9_RE = re.compile(r'<script[^>]+id="jsonData_R9DataStorage"[^>]*>(.*?)</script>', re.S)
 _TITLE_RE = re.compile(r"<title>([^<]*)</title>", re.I)
@@ -83,11 +84,6 @@ def _num(value):
         return None
     number = float(match.group(0))
     return int(number) if number.is_integer() and "." not in match.group(0) else number
-
-
-def _int(value):
-    number = _num(value)
-    return int(number) if number is not None else None
 
 
 parse_number = _num
@@ -177,14 +173,6 @@ def _money(block):
 
 def _bool(value):
     return value if isinstance(value, bool) else (None if value is None else str(value).lower() == "true")
-
-
-def _list(value):
-    return value if isinstance(value, list) else []
-
-
-def _dict(value):
-    return value if isinstance(value, dict) else {}
 
 
 def _slug_of(path):
